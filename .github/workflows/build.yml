@@ -1,0 +1,114 @@
+name: Build VST3
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows-x64
+          - os: macos-latest
+            name: macOS-Universal
+          - os: ubuntu-22.04
+            name: Linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxcomposite-dev libxext-dev libfreetype6-dev libfontconfig1-dev ninja-build
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build plugins and tests
+        run: cmake --build build --config Release --parallel 4 --target TromAVerb_VST3 trom_tests
+
+      - name: Run DSP tests
+        shell: bash
+        run: |
+          T=$(find build -type f \( -name trom_tests -o -name trom_tests.exe \) | head -1)
+          "$T"
+
+      - name: Collect
+        shell: bash
+        run: |
+          echo "TROM_VERSION=$(sed -n 's/^set(TROM_VERSION "\([0-9.]*\)").*/\1/p' CMakeLists.txt)" >> "$GITHUB_ENV"
+          mkdir -p dist
+          find build -type d -name "*.vst3" -path "*VST3*" -prune -exec cp -R {} dist/ \;
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Trom-A-Verb-v${{ env.TROM_VERSION }}-VST3-${{ matrix.name }}
+          path: dist
+
+  # Publishes a GitHub Release when the version in CMakeLists.txt is new: after a successful build
+  # (plugins and DSP checks) on a push to the default branch, if no release "v<version>" exists yet,
+  # it tags the commit "v<version>" and attaches the Windows, macOS and Linux VST3 zips.
+  # A push that doesn't change the version (README, docs) builds but doesn't release again.
+  release:
+    needs: build
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        shell: bash
+        run: |
+          VER=$(sed -n 's/^set(TROM_VERSION "\([0-9.]*\)").*/\1/p' CMakeLists.txt)
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          if gh release view "v$VER" > /dev/null 2>&1; then
+            echo "Release v$VER already exists: nothing to publish."
+            echo "NEW=false" >> "$GITHUB_ENV"
+          else
+            echo "NEW=true" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: env.NEW == 'true'
+        with:
+          path: artifacts
+
+      - name: Zip the plugins
+        if: env.NEW == 'true'
+        shell: bash
+        run: |
+          mkdir -p release
+          for d in artifacts/*/; do
+            n=$(basename "$d")
+            (cd "$d" && zip -qry "$GITHUB_WORKSPACE/release/$n.zip" .)
+          done
+          ls -la release
+
+      - name: Create the release
+        if: env.NEW == 'true'
+        shell: bash
+        run: |
+          cat > notes.md <<NOTES
+          Trom-A-Verb v$VER
+
+          Download the zip for your system and copy the .vst3 inside it to your VST3 folder:
+          - Windows: C:\Program Files\Common Files\VST3
+          - macOS: ~/Library/Audio/Plug-Ins/VST3/
+          - Linux: ~/.vst3/
+
+          Built for AVX2 / FMA processors (Windows and Linux). See README.md for details.
+          NOTES
+          gh release create "v$VER" release/*.zip --target "$GITHUB_SHA" --title "Trom-A-Verb v$VER" --notes-file notes.md
+
